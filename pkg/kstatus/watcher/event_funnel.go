@@ -17,6 +17,11 @@ import (
 type eventFunnel struct {
 	// ctx closure triggers shutdown
 	ctx context.Context
+	// consumerCtx is done once the consumer may have stopped reading the
+	// output channel. Only then are undeliverable events dropped. It is
+	// separate from ctx, so that events sent just before the reporter stops
+	// itself, such as a fatal error, still reach the consumer.
+	consumerCtx context.Context
 	// outCh is the funnel that consumes all events from input channels
 	outCh chan event.Event
 	// doneCh is closed after outCh is closed.
@@ -26,12 +31,17 @@ type eventFunnel struct {
 	counterCh chan int
 }
 
-func newEventFunnel(ctx context.Context) *eventFunnel {
+// newEventFunnel returns a funnel that shuts down once ctx is done. Events that
+// the output channel can't take are dropped once consumerCtx is done.
+// consumerCtx must be done whenever ctx is done because of the consumer, so
+// usually ctx is derived from consumerCtx.
+func newEventFunnel(ctx, consumerCtx context.Context) *eventFunnel {
 	funnel := &eventFunnel{
-		ctx:       ctx,
-		outCh:     make(chan event.Event),
-		doneCh:    make(chan struct{}),
-		counterCh: make(chan int),
+		ctx:         ctx,
+		consumerCtx: consumerCtx,
+		outCh:       make(chan event.Event),
+		doneCh:      make(chan struct{}),
+		counterCh:   make(chan int),
 	}
 	// Wait until the context is done and all input channels are closed.
 	// Then close out and done channels to signal completion.
@@ -93,9 +103,10 @@ func (m *eventFunnel) Done() <-chan struct{} {
 
 // drain a single input channel to a single output channel.
 //
-// Once the context is done, events that the output channel can't take are
-// dropped, so senders aren't blocked by a consumer that stopped reading after
-// cancelling the context. The input channel is still read until it is closed.
+// Once the consumer context is done, events that the output channel can't take
+// are dropped, so senders aren't blocked by a consumer that stopped reading
+// after cancelling its context. The input channel is still read until it is
+// closed.
 func (m *eventFunnel) drain(inCh <-chan event.Event, outCh chan<- event.Event) {
 	defer func() {
 		m.counterCh <- -1 // decrement counter
@@ -103,7 +114,7 @@ func (m *eventFunnel) drain(inCh <-chan event.Event, outCh chan<- event.Event) {
 	for event := range inCh {
 		select {
 		case outCh <- event:
-		case <-m.ctx.Done():
+		case <-m.consumerCtx.Done():
 		}
 	}
 }

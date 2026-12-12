@@ -181,6 +181,7 @@ func (w *ObjectStatusReporter) Start(ctx context.Context) <-chan event.Event {
 		w.informerRefs[gkn] = &informerReference{}
 	}
 
+	consumerCtx := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	w.context = ctx
 	w.cancel = cancel
@@ -189,7 +190,11 @@ func (w *ObjectStatusReporter) Start(ctx context.Context) <-chan event.Event {
 	// into out output channel. We can't use the normal fan-in pattern, because
 	// we need to be able to add and remove new input channels at runtime, as
 	// new informers are created and destroyed.
-	w.funnel = newEventFunnel(ctx)
+	//
+	// The funnel only drops events once the caller's context is done. When the
+	// reporter stops itself, after sending a fatal error, the caller is still
+	// reading, so that error must not be dropped.
+	w.funnel = newEventFunnel(ctx, consumerCtx)
 
 	// Send start requests.
 	for _, gkn := range w.Targets {

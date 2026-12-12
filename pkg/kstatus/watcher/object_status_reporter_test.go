@@ -17,9 +17,13 @@ import (
 	"github.com/fluxcd/cli-utils/pkg/testutil"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/kubectl/pkg/scheme"
 )
 
@@ -144,6 +148,55 @@ func TestStopWaitsForScheduledStatusCheck(t *testing.T) {
 				case <-timeout:
 					t.Fatal("event channel was not closed after the status check finished")
 				}
+			}
+		})
+	}
+}
+
+// TestWatchDeliversForbiddenError verifies that a Forbidden ListAndWatch
+// error reaches the caller as an ErrorEvent. The reporter stops itself right
+// after sending it, which must not cause the error to be dropped.
+//
+// The error used to be dropped at random, so the watch is repeated.
+func TestWatchDeliversForbiddenError(t *testing.T) {
+	for _, workers := range []int{1, 8} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			t.Parallel()
+
+			fakeMapper := testutil.NewFakeRESTMapper(
+				v1.SchemeGroupVersion.WithKind("Pod"),
+			)
+			pod := &unstructured.Unstructured{}
+			pod.SetGroupVersionKind(v1.SchemeGroupVersion.WithKind("Pod"))
+			pod.SetNamespace("default")
+			pod.SetName("forbidden")
+
+			for range 50 {
+				fakeClient := dynamicfake.NewSimpleDynamicClient(scheme.Scheme)
+				fakeClient.PrependReactor("list", "*", func(action clienttesting.Action) (bool, runtime.Object, error) {
+					return true, nil, newForbiddenResourceStatusError(action)
+				})
+				fakeClient.PrependWatchReactor("*", func(action clienttesting.Action) (bool, watch.Interface, error) {
+					return true, nil, newForbiddenResourceStatusError(action)
+				})
+
+				statusWatcher := NewDefaultStatusWatcher(fakeClient, fakeMapper)
+				statusWatcher.StatusComputeWorkers = workers
+
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				eventCh := statusWatcher.Watch(ctx,
+					object.ObjMetadataSet{object.UnstructuredToObjMetadata(pod)}, Options{})
+
+				var gotErr error
+				for e := range eventCh {
+					if e.Type == event.ErrorEvent {
+						gotErr = e.Error
+					}
+				}
+				cancel()
+
+				require.Error(t, gotErr, "Forbidden error was not delivered")
+				require.True(t, apierrors.IsForbidden(gotErr), "unexpected error: %v", gotErr)
 			}
 		})
 	}
